@@ -101,6 +101,45 @@ BONUS_KEYWORDS = [
     "part-time",
 ]
 
+# Reject unrelated roles when these appear in the job title
+EXCLUDED_TITLE_KEYWORDS = [
+    "sales",
+    "recruiter",
+    "recruiting",
+    "account executive",
+    "marketing",
+    "customer support",
+    "customer success",
+    "wordpress",
+    "shopify",
+    "seo",
+    "copywriter",
+    "content writer",
+    "graphic designer",
+    "video editor",
+    "data entry",
+    "virtual assistant",
+    "tutor",
+    "teacher",
+    "human resources",
+    "product manager",
+    "project manager",
+    "scrum master",
+    "react",
+    "frontend",
+    "front-end",
+    "angular",
+    "vue",
+    "php",
+    "laravel",
+    "ruby on rails",
+    "ios developer",
+    "android developer",
+    "bookkeeper",
+    "accountant",
+    "social media",
+]
+
 # Location filtering for remote boards (exclude strictly US/UK/EU-only roles)
 GLOBAL_OR_LATAM_HINTS = [
     "worldwide",
@@ -218,12 +257,18 @@ def is_location_compatible(location_text: str) -> bool:
     return True
 
 
+def normalize_title_key(platform: str, title: str) -> str:
+    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    return f"{platform.lower()}::{norm}"
+
+
 def score_job(title: str, text: str) -> tuple[int, list[str]]:
     haystack = f"{title} {text}".lower()
     title_l = title.lower()
     matched: list[str] = []
     score = 0
-    has_ai_match = False
+    title_ai_hits = 0
+    total_ai_hits = 0
 
     def contains_kw(source: str, kw: str) -> bool:
         if len(kw) <= 3:
@@ -232,17 +277,30 @@ def score_job(title: str, text: str) -> tuple[int, list[str]]:
 
     for kw in HIGH_PRIORITY_KEYWORDS:
         if contains_kw(haystack, kw):
-            has_ai_match = True
+            total_ai_hits += 1
             matched.append(kw)
-            score += 4 if contains_kw(title_l, kw) else 3
+            if contains_kw(title_l, kw):
+                title_ai_hits += 1
+                score += 5
+            else:
+                score += 3
 
     for kw in CORE_AI_KEYWORDS:
         if contains_kw(haystack, kw):
-            has_ai_match = True
+            total_ai_hits += 1
             matched.append(kw)
-            score += 3 if contains_kw(title_l, kw) else 2
+            if contains_kw(title_l, kw):
+                title_ai_hits += 1
+                score += 4
+            else:
+                score += 2
 
-    if not has_ai_match:
+    # Reject clearly unrelated titles unless they explicitly target AI/CV in the title
+    if title_ai_hits == 0 and any(contains_kw(title_l, bad) for bad in EXCLUDED_TITLE_KEYWORDS):
+        return 0, []
+
+    # Require either an explicit AI/CV keyword in the title OR >= 2 AI/ML matches overall
+    if title_ai_hits == 0 and total_ai_hits < 2:
         return 0, []
 
     for kw in BONUS_KEYWORDS:
@@ -250,7 +308,6 @@ def score_job(title: str, text: str) -> tuple[int, list[str]]:
             matched.append(kw)
             score += 1
 
-    # Deduplicate while preserving order
     unique_matched = list(dict.fromkeys(matched))
     return score, unique_matched[:5]
 
@@ -564,21 +621,27 @@ def fetch_jobicy(cutoff: datetime) -> list[Job]:
 # ---------------------------------------------------------------------------
 
 
-def load_seen() -> set[str]:
+def load_seen() -> tuple[set[str], set[str]]:
     if not SEEN_FILE.exists():
-        return set()
+        return set(), set()
     try:
         data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-        return set(data.get("seen_ids", []))
+        return set(data.get("seen_ids", [])), set(data.get("seen_titles", []))
     except Exception:
-        return set()
+        return set(), set()
 
 
-def save_seen(seen_ids: set[str]) -> None:
-    # Keep last 2000 IDs so the file stays tiny forever
-    trimmed = sorted(seen_ids)[-2000:]
+def save_seen(seen_ids: set[str], seen_titles: set[str]) -> None:
+    # Keep last 2000 entries so the file stays tiny forever
     SEEN_FILE.write_text(
-        json.dumps({"updated_at": datetime.now(timezone.utc).isoformat(), "seen_ids": trimmed}, indent=2),
+        json.dumps(
+            {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "seen_ids": sorted(seen_ids)[-2000:],
+                "seen_titles": sorted(seen_titles)[-2000:],
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
@@ -674,14 +737,39 @@ def send_daily_report(webhook_url: str, jobs: list[Job], stats: dict[str, int]) 
             payload["content"] = header
         post_discord(webhook_url, payload)
 
+    # Quick-scan title list at the end so Mateo can spot relevant jobs fast
+    lines = [f"📋 **Resumen rápido de títulos ({len(jobs)}):**"]
+    for idx, job in enumerate(jobs, start=1):
+        lines.append(f"{idx}. **[{job.platform}]** [{job.title}](<{job.url}>)")
+    summary_msg = "\n".join(lines)
+    if len(summary_msg) > 1950:
+        summary_msg = summary_msg[:1947] + "…"
+    post_discord(
+        webhook_url,
+        {
+            "username": "AI Job Radar",
+            "content": summary_msg,
+        },
+    )
+
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 
-def select_top_jobs(all_jobs: list[Job], seen_ids: set[str]) -> list[Job]:
-    fresh = [j for j in all_jobs if j.job_id not in seen_ids]
+def select_top_jobs(
+    all_jobs: list[Job], seen_ids: set[str], seen_titles: set[str]
+) -> list[Job]:
+    fresh: list[Job] = []
+    batch_titles: set[str] = set()
+    for j in all_jobs:
+        tkey = normalize_title_key(j.platform, j.title)
+        if j.job_id in seen_ids or tkey in seen_titles or tkey in batch_titles:
+            continue
+        batch_titles.add(tkey)
+        fresh.append(j)
+
     fresh.sort(key=lambda j: (j.score, j.published_at), reverse=True)
 
     selected: list[Job] = []
@@ -704,7 +792,7 @@ def main() -> int:
         return 1
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_AGE_HOURS)
-    seen_ids = load_seen()
+    seen_ids, seen_titles = load_seen()
 
     fetchers = [
         ("Freelancer.com", fetch_freelancer),
@@ -720,7 +808,7 @@ def main() -> int:
         print(f"[{name}] {len(found)} ofertas relevantes en las últimas {MAX_AGE_HOURS}h")
         all_jobs.extend(found)
 
-    selected = select_top_jobs(all_jobs, seen_ids)
+    selected = select_top_jobs(all_jobs, seen_ids, seen_titles)
     stats: dict[str, int] = {}
     for j in selected:
         stats[j.platform] = stats.get(j.platform, 0) + 1
@@ -730,7 +818,8 @@ def main() -> int:
 
     if SAVE_SEEN and selected:
         seen_ids.update(j.job_id for j in selected)
-        save_seen(seen_ids)
+        seen_titles.update(normalize_title_key(j.platform, j.title) for j in selected)
+        save_seen(seen_ids, seen_titles)
 
     print("Listo.")
     return 0
