@@ -34,8 +34,21 @@ REQUEST_TIMEOUT = 20
 MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "48"))
 MAX_TOTAL_JOBS = int(os.getenv("MAX_TOTAL_JOBS", "15"))
 MAX_PER_PLATFORM = int(os.getenv("MAX_PER_PLATFORM", "5"))
+MIN_BUDGET_USD = int(os.getenv("MIN_BUDGET_USD", "50"))
 SEEN_FILE = Path(os.getenv("SEEN_FILE", "seen_jobs.json"))
 SAVE_SEEN = os.getenv("SAVE_SEEN", "true").lower() == "true"
+
+# Approximate FX rates to USD for filtering out low-budget Freelancer traps
+FX_TO_USD = {
+    "USD": 1.0,
+    "EUR": 1.08,
+    "GBP": 1.27,
+    "AUD": 0.65,
+    "CAD": 0.72,
+    "NZD": 0.60,
+    "SGD": 0.74,
+    "INR": 0.012,
+}
 
 # Colombia timezone (UTC-5)
 COT = timezone(timedelta(hours=-5))
@@ -257,9 +270,50 @@ def is_location_compatible(location_text: str) -> bool:
     return True
 
 
-def normalize_title_key(platform: str, title: str) -> str:
-    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
-    return f"{platform.lower()}::{norm}"
+def normalize_title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+
+
+def estimate_max_budget_usd(budget_text: str) -> float | None:
+    """Parse Freelancer budget string (e.g. '₹1500 - ₹12500 INR' or '$250 - $750 USD') -> max USD."""
+    if not budget_text:
+        return None
+    upper = budget_text.upper()
+    # Skip hourly rates from fixed-budget floor check (hourly rates like $20/hr are fine)
+    if "/HR" in upper or "PER HOUR" in upper:
+        return None
+    currency = "USD"
+    for cur in FX_TO_USD:
+        if cur in upper:
+            currency = cur
+            break
+    if "₹" in budget_text:
+        currency = "INR"
+    elif "€" in budget_text:
+        currency = "EUR"
+    elif "£" in budget_text:
+        currency = "GBP"
+
+    nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", budget_text)]
+    if not nums:
+        return None
+    return max(nums) * FX_TO_USD.get(currency, 1.0)
+
+
+def match_badge(score: int) -> str:
+    if score >= 9:
+        return "🔥 Top Match"
+    if score >= 6:
+        return "⭐ Muy relevante"
+    return "✅ Relevante"
+
+
+def match_icon(score: int) -> str:
+    if score >= 9:
+        return "🔥"
+    if score >= 6:
+        return "⭐"
+    return "✅"
 
 
 def score_job(title: str, text: str) -> tuple[int, list[str]]:
@@ -360,6 +414,9 @@ def fetch_freelancer(cutoff: datetime) -> list[Job]:
             # Extract budget if present in Freelancer RSS description
             budget_match = re.search(r"\(Budget:\s*([^)]+)\)", desc_raw, re.IGNORECASE)
             compensation = budget_match.group(1).strip() if budget_match else "Ver proyecto"
+            max_usd = estimate_max_budget_usd(compensation)
+            if max_usd is not None and max_usd < MIN_BUDGET_USD:
+                continue
             desc_clean = re.sub(r"\(Budget:[^)]+\)", "", desc_raw, flags=re.IGNORECASE)
             summary = clean_text(desc_clean, max_len=220)
 
@@ -707,20 +764,22 @@ def send_daily_report(webhook_url: str, jobs: list[Job], stats: dict[str, int]) 
     )
 
     embeds = []
-    for job in jobs:
+    for idx, job in enumerate(jobs, start=1):
         kws_str = ", ".join(job.matched_keywords)
         age_str = format_age(job.published_at, now_utc)
+        badge = match_badge(job.score)
         embeds.append(
             {
-                "title": f"[{job.platform}] {job.title}"[:256],
+                "title": f"{idx}. [{job.platform}] {job.title}"[:256],
                 "url": job.url,
-                "description": (job.summary or "Sin descripción breve.")[:350],
+                "description": (job.summary or "Sin descripción breve.")[:320],
                 "color": PLATFORM_COLORS.get(job.platform, 0x5865F2),
                 "fields": [
+                    {"name": "🎯 Nivel", "value": badge, "inline": True},
                     {"name": "💰 Pago / Presupuesto", "value": job.compensation[:100], "inline": True},
-                    {"name": "🌍 Modalidad", "value": job.location[:100], "inline": True},
                     {"name": "🕒 Publicado", "value": f"{age_str} · {job.company}"[:100], "inline": True},
-                    {"name": "🎯 Coincidencias", "value": kws_str[:200] or "IA / ML", "inline": False},
+                    {"name": "🌍 Modalidad", "value": job.location[:100], "inline": True},
+                    {"name": "🧩 Skills detectadas", "value": kws_str[:200] or "IA / ML", "inline": True},
                 ],
             }
         )
@@ -737,10 +796,15 @@ def send_daily_report(webhook_url: str, jobs: list[Job], stats: dict[str, int]) 
             payload["content"] = header
         post_discord(webhook_url, payload)
 
-    # Quick-scan title list at the end so Mateo can spot relevant jobs fast
-    lines = [f"📋 **Resumen rápido de títulos ({len(jobs)}):**"]
+    # Quick-scan summary table/list at the end so Mateo can spot relevant jobs in 3 seconds
+    lines = [
+        f"📋 **Resumen rápido ({len(jobs)} ofertas) — `🔥 Top` · `⭐ Muy relevante` · `✅ Relevante`**",
+        "",
+    ]
     for idx, job in enumerate(jobs, start=1):
-        lines.append(f"{idx}. **[{job.platform}]** [{job.title}](<{job.url}>)")
+        icon = match_icon(job.score)
+        comp = f" — `{job.compensation}`" if job.compensation and job.compensation != "No especificado" else ""
+        lines.append(f"`{idx}.` {icon} **[{job.platform}]** [{job.title}](<{job.url}>){comp}")
     summary_msg = "\n".join(lines)
     if len(summary_msg) > 1950:
         summary_msg = summary_msg[:1947] + "…"
@@ -764,7 +828,7 @@ def select_top_jobs(
     fresh: list[Job] = []
     batch_titles: set[str] = set()
     for j in all_jobs:
-        tkey = normalize_title_key(j.platform, j.title)
+        tkey = normalize_title_key(j.title)
         if j.job_id in seen_ids or tkey in seen_titles or tkey in batch_titles:
             continue
         batch_titles.add(tkey)
@@ -818,7 +882,7 @@ def main() -> int:
 
     if SAVE_SEEN and selected:
         seen_ids.update(j.job_id for j in selected)
-        seen_titles.update(normalize_title_key(j.platform, j.title) for j in selected)
+        seen_titles.update(normalize_title_key(j.title) for j in selected)
         save_seen(seen_ids, seen_titles)
 
     print("Listo.")
