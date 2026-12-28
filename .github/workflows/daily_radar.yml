@@ -27,6 +27,8 @@ jobs:
           MAX_AGE_HOURS: '48'
           MAX_TOTAL_JOBS: '15'
           MAX_PER_PLATFORM: '5'
+          MIN_BUDGET_USD: '50'
+          MAX_FREELANCER_BIDS: '20'
         run: python job_radar.py
 
       - name: Save seen jobs history

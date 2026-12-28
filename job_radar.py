@@ -35,6 +35,7 @@ MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "48"))
 MAX_TOTAL_JOBS = int(os.getenv("MAX_TOTAL_JOBS", "15"))
 MAX_PER_PLATFORM = int(os.getenv("MAX_PER_PLATFORM", "5"))
 MIN_BUDGET_USD = int(os.getenv("MIN_BUDGET_USD", "50"))
+MAX_FREELANCER_BIDS = int(os.getenv("MAX_FREELANCER_BIDS", "20"))
 SEEN_FILE = Path(os.getenv("SEEN_FILE", "seen_jobs.json"))
 SAVE_SEEN = os.getenv("SAVE_SEEN", "true").lower() == "true"
 
@@ -387,8 +388,28 @@ def format_salary(min_sal, max_sal, currency: str = "USD") -> str:
 # ---------------------------------------------------------------------------
 
 
+def fetch_freelancer_stats(project_ids: list[str]) -> dict[str, dict]:
+    """Batch-fetch exact bid_count and structured budget from Freelancer public projects endpoint."""
+    stats: dict[str, dict] = {}
+    if not project_ids:
+        return stats
+    for i in range(0, len(project_ids), 50):
+        chunk = project_ids[i : i + 50]
+        qs = "&".join(f"projects[]={pid}" for pid in chunk)
+        url = f"https://www.freelancer.com/api/projects/0.1/projects/?{qs}"
+        try:
+            payload = json.loads(http_get(url))
+            for proj in payload.get("result", {}).get("projects", []):
+                pid = str(proj.get("id") or "")
+                if pid:
+                    stats[pid] = proj
+        except Exception as exc:
+            print(f"[Freelancer:stats] Error: {exc}", file=sys.stderr)
+    return stats
+
+
 def fetch_freelancer(cutoff: datetime) -> list[Job]:
-    jobs: dict[str, Job] = {}
+    candidates: dict[str, tuple[str, Job]] = {}
     for skill in FREELANCER_SKILLS:
         url = f"https://www.freelancer.com/rss/job_{skill}.xml"
         try:
@@ -408,15 +429,11 @@ def fetch_freelancer(cutoff: datetime) -> list[Job]:
                 continue
 
             job_id = f"freelancer:{guid or link}"
-            if job_id in jobs:
+            if job_id in candidates:
                 continue
 
-            # Extract budget if present in Freelancer RSS description
             budget_match = re.search(r"\(Budget:\s*([^)]+)\)", desc_raw, re.IGNORECASE)
             compensation = budget_match.group(1).strip() if budget_match else "Ver proyecto"
-            max_usd = estimate_max_budget_usd(compensation)
-            if max_usd is not None and max_usd < MIN_BUDGET_USD:
-                continue
             desc_clean = re.sub(r"\(Budget:[^)]+\)", "", desc_raw, flags=re.IGNORECASE)
             summary = clean_text(desc_clean, max_len=220)
 
@@ -424,20 +441,61 @@ def fetch_freelancer(cutoff: datetime) -> list[Job]:
             if score == 0:
                 continue
 
-            jobs[job_id] = Job(
-                job_id=job_id,
-                platform="Freelancer.com",
-                title=title,
-                company="Proyecto Freelance",
-                url=link,
-                summary=summary,
-                compensation=compensation,
-                location="Global / Remoto",
-                published_at=pub_dt,
-                matched_keywords=kws,
-                score=score,
+            pid_match = re.search(r"(\d+)$", guid)
+            numeric_id = pid_match.group(1) if pid_match else ""
+
+            candidates[job_id] = (
+                numeric_id,
+                Job(
+                    job_id=job_id,
+                    platform="Freelancer.com",
+                    title=title,
+                    company="Proyecto Freelance",
+                    url=link,
+                    summary=summary,
+                    compensation=compensation,
+                    location="Global / Remoto",
+                    published_at=pub_dt,
+                    matched_keywords=kws,
+                    score=score,
+                ),
             )
-    return list(jobs.values())
+
+    # Enrich with exact bid counts & budgets from Freelancer API and filter out > MAX_FREELANCER_BIDS
+    pids = [pid for pid, _ in candidates.values() if pid]
+    stats_map = fetch_freelancer_stats(pids)
+
+    filtered: list[Job] = []
+    for pid, job in candidates.values():
+        proj = stats_map.get(pid)
+        if proj:
+            bid_count = (proj.get("bid_stats") or {}).get("bid_count")
+            if isinstance(bid_count, int) and bid_count > MAX_FREELANCER_BIDS:
+                continue
+
+            budget = proj.get("budget") or {}
+            currency = (proj.get("currency") or {}).get("code") or "USD"
+            bmin, bmax = budget.get("minimum"), budget.get("maximum")
+            if bmin or bmax:
+                job.compensation = format_salary(bmin, bmax, currency)
+            if isinstance(bid_count, int):
+                job.compensation = f"{job.compensation} · {bid_count} bids"
+
+            max_usd = (
+                float(bmax or bmin) * FX_TO_USD.get(currency, 1.0)
+                if (bmax or bmin)
+                else estimate_max_budget_usd(job.compensation)
+            )
+            if max_usd is not None and max_usd < MIN_BUDGET_USD:
+                continue
+        else:
+            max_usd = estimate_max_budget_usd(job.compensation)
+            if max_usd is not None and max_usd < MIN_BUDGET_USD:
+                continue
+
+        filtered.append(job)
+
+    return filtered
 
 
 def fetch_remoteok(cutoff: datetime) -> list[Job]:
