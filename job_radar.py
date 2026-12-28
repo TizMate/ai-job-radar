@@ -350,8 +350,8 @@ def score_job(title: str, text: str) -> tuple[int, list[str]]:
             else:
                 score += 2
 
-    # Reject clearly unrelated titles unless they explicitly target AI/CV in the title
-    if title_ai_hits == 0 and any(contains_kw(title_l, bad) for bad in EXCLUDED_TITLE_KEYWORDS):
+    # Always reject clearly non-engineering roles (e.g. "Sales Partner for AI Automation")
+    if any(contains_kw(title_l, bad) for bad in EXCLUDED_TITLE_KEYWORDS):
         return 0, []
 
     # Require either an explicit AI/CV keyword in the title OR >= 2 AI/ML matches overall
