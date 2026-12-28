@@ -1,0 +1,38 @@
+name: Daily AI Job Radar
+
+on:
+  schedule:
+    # 12:00 PM Colombia (UTC-5) = 17:00 UTC todos los días
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run AI Job Radar
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MAX_AGE_HOURS: '48'
+          MAX_TOTAL_JOBS: '15'
+          MAX_PER_PLATFORM: '5'
+        run: python job_radar.py
+
+      - name: Save seen jobs history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen_jobs.json
+          git diff --staged --quiet || git commit -m "chore: update seen jobs"
+          git push
