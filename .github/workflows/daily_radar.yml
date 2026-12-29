@@ -2,8 +2,8 @@ name: Daily AI Job Radar
 
 on:
   schedule:
-    # 12:00 PM Colombia (UTC-5) = 17:00 UTC todos los días
-    - cron: '0 17 * * *'
+    # 11:53 AM Colombia (UTC-5) = 16:53 UTC todos los días (evita la cola del minuto :00)
+    - cron: '53 16 * * *'
   workflow_dispatch:
 
 permissions:

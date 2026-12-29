@@ -672,8 +672,9 @@ def fetch_jobicy(cutoff: datetime) -> list[Job]:
     results: list[Job] = []
     seen_local: set[str] = set()
     endpoints = [
-        "https://jobicy.com/api/v2/remote-jobs?count=50&tag=ai",
-        "https://jobicy.com/api/v2/remote-jobs?count=50&tag=python",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=latam",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=anywhere&tag=ai",
+        "https://jobicy.com/api/v2/remote-jobs?count=50&geo=anywhere&tag=python",
         "https://jobicy.com/api/v2/remote-jobs?count=50&tag=machine-learning",
     ]
     for endpoint in endpoints:
